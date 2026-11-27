@@ -1,0 +1,14 @@
+[Unit]
+Description=Sync HP OmniBook 5 Flip speaker and mic mute LEDs with PipeWire
+After=sound.target
+
+[Service]
+Type=simple
+Environment=HP_LED_UID=1000
+Environment=HP_LED_GID=1000
+ExecStart=/usr/bin/python3 /usr/local/bin/hp-audio-leds.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

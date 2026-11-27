@@ -1,0 +1,12 @@
+[Unit]
+Description=Desktop notifications for USB-C / AC charger connections
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/charger_notify.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

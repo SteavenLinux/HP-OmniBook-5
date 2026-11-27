@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Charger & Power Status
+Comment=Check charger wattage, voltage, current, and USB-C PD status
+Exec=check_charger_gui.py
+Icon=battery-good-charging
+Terminal=false
+Categories=System;Monitor;Utility;
+Keywords=charger;wattage;power;usb-c;pd;battery;
+StartupWMClass=dev.omarhanykasban.CheckCharger
