@@ -83,3 +83,35 @@ To also install and enable the background charger notification service (`charger
 ```bash
 ./check-charger/uninstall.sh
 ```
+
+---
+
+## 3. USB Devices — lsusb GUI (`lsusb-gui/`)
+
+PyQt5 desktop GUI for inspecting connected USB devices, bus topology (`lsusb -t`), verbose descriptors (`lsusb -v`), and Linux `/sys/bus/usb/devices` attributes.
+
+### Components
+
+- [`lsusb-gui/lsusb-gui`](lsusb-gui/lsusb-gui) — PyQt5 application with list/tree views, search filter, 2-second auto-refresh toggle, descriptor search, and `.txt`/`.json` report export.
+- [`lsusb-gui/usb_info.py`](lsusb-gui/usb_info.py) — USB device discovery, `lsusb -t` tree parser, and sysfs metadata collector.
+- [`lsusb-gui/lsusb-gui.desktop`](lsusb-gui/lsusb-gui.desktop) — Desktop launcher entry.
+
+### Requirements
+
+- `python3`
+- `python3-pyqt5` (`PyQt5`)
+- `usbutils` (`lsusb`)
+
+### Install
+
+Installs to `~/.local/bin` and `~/.local/share/applications`:
+
+```bash
+./lsusb-gui/install.sh
+```
+
+### Uninstall
+
+```bash
+./lsusb-gui/uninstall.sh
+```

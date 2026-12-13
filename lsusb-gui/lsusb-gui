@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""PyQt5 GUI frontend for lsusb and Linux USB sysfs inspection."""
+
+from __future__ import annotations
+
+import json
+import sys
+from datetime import datetime
+from typing import Optional
+
+from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtGui import QFont, QIcon, QKeySequence
+from PyQt5.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QShortcut,
+    QSplitter,
+    QStackedWidget,
+    QStatusBar,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QToolBar,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from usb_info import (
+    UsbDevice,
+    UsbInterfaceNode,
+    get_raw_lsusb_outputs,
+    get_verbose_descriptors,
+    list_usb_devices,
+    parse_usb_tree,
+)
+
+
+class LsusbMainWindow(QMainWindow):
+    """Main application window for lsusb-gui."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("USB Devices (lsusb GUI)")
+        self.resize(1180, 740)
+        icon = QIcon.fromTheme("drive-removable-media-usb")
+        if not icon.isNull():
+            self.setWindowIcon(icon)
+
+        self._devices: list[UsbDevice] = []
+        self._device_map: dict[tuple[int, int], UsbDevice] = {}
+        self._tree_roots: list[UsbInterfaceNode] = []
+        self._selected_key: Optional[tuple[int, int]] = None
+        self._last_snapshot: list[tuple[int, int, str, str]] = []
+
+        self._build_ui()
+        self._setup_shortcuts()
+
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setInterval(2000)
+        self._refresh_timer.timeout.connect(self._on_auto_refresh)
+
+        self.refresh_devices()
+
+    def _build_ui(self) -> None:
+        toolbar = QToolBar("Main Toolbar")
+        toolbar.setMovable(False)
+        self.addToolBar(toolbar)
+
+        self.btn_list_view = QPushButton("List View")
+        self.btn_list_view.setCheckable(True)
+        self.btn_list_view.setChecked(True)
+        self.btn_list_view.clicked.connect(lambda: self._set_view_mode(0))
+        toolbar.addWidget(self.btn_list_view)
+
+        self.btn_tree_view = QPushButton("Tree View (lsusb -t)")
+        self.btn_tree_view.setCheckable(True)
+        self.btn_tree_view.clicked.connect(lambda: self._set_view_mode(1))
+        toolbar.addWidget(self.btn_tree_view)
+
+        toolbar.addSeparator()
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Filter by name, VID:PID, driver, bus...")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setMinimumWidth(260)
+        self.search_input.textChanged.connect(self._apply_filter)
+        toolbar.addWidget(self.search_input)
+
+        toolbar.addSeparator()
+
+        self.chk_root_hubs = QCheckBox("Show Root Hubs")
+        self.chk_root_hubs.setChecked(True)
+        self.chk_root_hubs.toggled.connect(self._apply_filter)
+        toolbar.addWidget(self.chk_root_hubs)
+
+        self.chk_auto_refresh = QCheckBox("Auto-Refresh (2s)")
+        self.chk_auto_refresh.toggled.connect(self._toggle_auto_refresh)
+        toolbar.addWidget(self.chk_auto_refresh)
+
+        spacer = QWidget()
+        spacer.setSizePolicy(
+            spacer.sizePolicy().Expanding, spacer.sizePolicy().Preferred
+        )
+        toolbar.addWidget(spacer)
+
+        self.btn_refresh = QPushButton("Refresh")
+        refresh_icon = QIcon.fromTheme("view-refresh")
+        if not refresh_icon.isNull():
+            self.btn_refresh.setIcon(refresh_icon)
+        self.btn_refresh.clicked.connect(lambda: self.refresh_devices())
+        toolbar.addWidget(self.btn_refresh)
+
+        self.btn_export = QPushButton("Export...")
+        export_icon = QIcon.fromTheme("document-save")
+        if not export_icon.isNull():
+            self.btn_export.setIcon(export_icon)
+        self.btn_export.clicked.connect(self._export_report)
+        toolbar.addWidget(self.btn_export)
+
+        # Central splitter
+        splitter = QSplitter(Qt.Horizontal)
+        self.setCentralWidget(splitter)
+
+        # Left pane: stacked List / Tree views
+        self.view_stack = QStackedWidget()
+        splitter.addWidget(self.view_stack)
+
+        self.list_tree = QTreeWidget()
+        self.list_tree.setRootIsDecorated(False)
+        self.list_tree.setAlternatingRowColors(True)
+        self.list_tree.setSortingEnabled(True)
+        self.list_tree.setHeaderLabels(
+            ["Bus", "Dev", "ID", "Device", "Speed", "Driver"]
+        )
+        self.list_tree.header().setSectionResizeMode(QHeaderView.Interactive)
+        self.list_tree.setColumnWidth(0, 52)
+        self.list_tree.setColumnWidth(1, 52)
+        self.list_tree.setColumnWidth(2, 95)
+        self.list_tree.setColumnWidth(3, 250)
+        self.list_tree.setColumnWidth(4, 150)
+        self.list_tree.setColumnWidth(5, 95)
+        self.list_tree.currentItemChanged.connect(self._on_list_selection_changed)
+        self.view_stack.addWidget(self.list_tree)
+
+        self.topo_tree = QTreeWidget()
+        self.topo_tree.setAlternatingRowColors(True)
+        self.topo_tree.setHeaderLabels(
+            ["Topology / Device", "Class", "Driver", "Speed"]
+        )
+        self.topo_tree.header().setSectionResizeMode(QHeaderView.Interactive)
+        self.topo_tree.setColumnWidth(0, 300)
+        self.topo_tree.setColumnWidth(1, 160)
+        self.topo_tree.setColumnWidth(2, 100)
+        self.topo_tree.setColumnWidth(3, 95)
+        self.topo_tree.currentItemChanged.connect(self._on_topo_selection_changed)
+        self.view_stack.addWidget(self.topo_tree)
+
+        # Right pane: Device details tabs
+        right_container = QWidget()
+        right_layout = QVBoxLayout(right_container)
+        right_layout.setContentsMargins(6, 6, 6, 6)
+
+        header_row = QHBoxLayout()
+        self.lbl_device_title = QLabel("Select a USB device")
+        title_font = QFont()
+        title_font.setPointSize(12)
+        title_font.setBold(True)
+        self.lbl_device_title.setFont(title_font)
+        self.lbl_device_title.setWordWrap(True)
+        header_row.addWidget(self.lbl_device_title, 1)
+
+        self.btn_copy_id = QPushButton("Copy VID:PID")
+        self.btn_copy_id.setEnabled(False)
+        self.btn_copy_id.clicked.connect(self._copy_selected_id)
+        header_row.addWidget(self.btn_copy_id)
+        right_layout.addLayout(header_row)
+
+        self.lbl_device_subtitle = QLabel("")
+        self.lbl_device_subtitle.setStyleSheet("color: palette(mid);")
+        right_layout.addWidget(self.lbl_device_subtitle)
+
+        self.detail_tabs = QTabWidget()
+        right_layout.addWidget(self.detail_tabs, 1)
+
+        # Tab 1: Overview table
+        self.overview_table = self._create_kv_table(["Property", "Value"])
+        self.detail_tabs.addTab(self.overview_table, "Overview")
+
+        # Tab 2: Verbose descriptors (lsusb -v)
+        verbose_tab = QWidget()
+        verbose_layout = QVBoxLayout(verbose_tab)
+        verbose_layout.setContentsMargins(4, 4, 4, 4)
+
+        verbose_bar = QHBoxLayout()
+        self.desc_search = QLineEdit()
+        self.desc_search.setPlaceholderText("Find in descriptors...")
+        self.desc_search.setClearButtonEnabled(True)
+        self.desc_search.returnPressed.connect(self._find_in_descriptors)
+        verbose_bar.addWidget(self.desc_search, 1)
+
+        btn_find_next = QPushButton("Find Next")
+        btn_find_next.clicked.connect(self._find_in_descriptors)
+        verbose_bar.addWidget(btn_find_next)
+
+        btn_copy_desc = QPushButton("Copy All")
+        btn_copy_desc.clicked.connect(self._copy_descriptors)
+        verbose_bar.addWidget(btn_copy_desc)
+        verbose_layout.addLayout(verbose_bar)
+
+        self.verbose_text = QPlainTextEdit()
+        self.verbose_text.setReadOnly(True)
+        mono = QFont("Monospace")
+        mono.setStyleHint(QFont.Monospace)
+        self.verbose_text.setFont(mono)
+        verbose_layout.addWidget(self.verbose_text, 1)
+        self.detail_tabs.addTab(verbose_tab, "Descriptors (lsusb -v)")
+
+        # Tab 3: Sysfs attributes
+        self.sysfs_table = self._create_kv_table(["Sysfs Attribute", "Value"])
+        self.detail_tabs.addTab(self.sysfs_table, "Sysfs Attributes")
+
+        splitter.addWidget(right_container)
+        splitter.setStretchFactor(0, 5)
+        splitter.setStretchFactor(1, 5)
+
+        self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+
+    @staticmethod
+    def _create_kv_table(headers: list[str]) -> QTableWidget:
+        table = QTableWidget(0, 2)
+        table.setHorizontalHeaderLabels(headers)
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.setAlternatingRowColors(True)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        return table
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence("F5"), self, activated=self.refresh_devices)
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self.search_input.setFocus)
+
+    def _set_view_mode(self, index: int) -> None:
+        self.btn_list_view.setChecked(index == 0)
+        self.btn_tree_view.setChecked(index == 1)
+        self.view_stack.setCurrentIndex(index)
+
+    def _toggle_auto_refresh(self, enabled: bool) -> None:
+        if enabled:
+            self._refresh_timer.start()
+        else:
+            self._refresh_timer.stop()
+
+    def _on_auto_refresh(self) -> None:
+        devices = list_usb_devices()
+        snapshot = [(d.bus, d.dev, d.vid, d.pid) for d in devices]
+        if snapshot != self._last_snapshot:
+            self.refresh_devices(devices)
+
+    def refresh_devices(self, preloaded: Optional[list[UsbDevice]] = None) -> None:
+        """Reload USB devices and topology from lsusb + sysfs."""
+        self._devices = (
+            preloaded if isinstance(preloaded, list) else list_usb_devices()
+        )
+        self._device_map = {d.bus_dev_key: d for d in self._devices}
+        self._last_snapshot = [(d.bus, d.dev, d.vid, d.pid) for d in self._devices]
+        self._tree_roots = parse_usb_tree()
+
+        self._populate_views()
+        self._update_status_bar()
+
+        if self._selected_key and self._selected_key in self._device_map:
+            self._select_device_in_views(self._selected_key)
+            self._show_device_details(self._device_map[self._selected_key])
+        elif self.list_tree.topLevelItemCount() > 0:
+            first = self.list_tree.topLevelItem(0)
+            self.list_tree.setCurrentItem(first)
+        else:
+            self._clear_details()
+
+    def _matches_filter(self, dev: UsbDevice) -> bool:
+        if not self.chk_root_hubs.isChecked() and dev.is_root_hub:
+            return False
+        query = self.search_input.text().strip().lower()
+        if not query:
+            return True
+        haystack = " ".join(
+            [
+                f"{dev.bus:03d}",
+                f"{dev.dev:03d}",
+                dev.id_str,
+                dev.description,
+                dev.manufacturer,
+                dev.product,
+                dev.driver,
+                dev.speed,
+                dev.sysfs_name or "",
+            ]
+        ).lower()
+        return query in haystack
+
+    def _populate_views(self) -> None:
+        self._populate_list_view()
+        self._populate_topo_view()
+
+    def _populate_list_view(self) -> None:
+        self.list_tree.blockSignals(True)
+        self.list_tree.clear()
+        for dev in self._devices:
+            if not self._matches_filter(dev):
+                continue
+            item = QTreeWidgetItem(
+                [
+                    f"{dev.bus:03d}",
+                    f"{dev.dev:03d}",
+                    dev.id_str,
+                    dev.display_name,
+                    dev.speed or "-",
+                    dev.driver or "-",
+                ]
+            )
+            item.setData(0, Qt.UserRole, dev.bus_dev_key)
+            if dev.is_root_hub:
+                for col in range(6):
+                    font = item.font(col)
+                    font.setItalic(True)
+                    item.setFont(col, font)
+            self.list_tree.addTopLevelItem(item)
+        self.list_tree.blockSignals(False)
+
+    def _populate_topo_view(self) -> None:
+        self.topo_tree.blockSignals(True)
+        self.topo_tree.clear()
+        query = self.search_input.text().strip().lower()
+        show_hubs = self.chk_root_hubs.isChecked()
+
+        def build_node(node: UsbInterfaceNode) -> Optional[QTreeWidgetItem]:
+            dev = self._device_map.get((node.bus, node.dev))
+            label = f"Bus {node.bus:03d} " if node.indent_level == 0 else ""
+            if node.interface is not None:
+                label += f"Port {node.port} • Dev {node.dev:03d} • If {node.interface}"
+            else:
+                dev_name = dev.display_name if dev else f"Dev {node.dev:03d}"
+                label += f"Port {node.port} • Dev {node.dev:03d}: {dev_name}"
+
+            item = QTreeWidgetItem(
+                [label, node.dev_class, node.driver, node.speed]
+            )
+            item.setData(0, Qt.UserRole, (node.bus, node.dev))
+
+            child_items: list[QTreeWidgetItem] = []
+            for child in node.children:
+                child_item = build_node(child)
+                if child_item is not None:
+                    child_items.append(child_item)
+
+            for child_item in child_items:
+                item.addChild(child_item)
+
+            self_matches = True
+            if query:
+                haystack = " ".join(
+                    [
+                        label,
+                        node.dev_class,
+                        node.driver,
+                        node.speed,
+                        dev.id_str if dev else "",
+                        dev.description if dev else "",
+                    ]
+                ).lower()
+                self_matches = query in haystack
+
+            if not show_hubs and dev and dev.is_root_hub and not child_items:
+                return None
+            if query and not self_matches and not child_items:
+                return None
+            return item
+
+        for root in self._tree_roots:
+            root_item = build_node(root)
+            if root_item is not None:
+                self.topo_tree.addTopLevelItem(root_item)
+
+        self.topo_tree.expandAll()
+        self.topo_tree.blockSignals(False)
+
+    def _apply_filter(self) -> None:
+        self._populate_views()
+        if self._selected_key:
+            self._select_device_in_views(self._selected_key)
+
+    def _select_device_in_views(self, key: tuple[int, int]) -> None:
+        self.list_tree.blockSignals(True)
+        for i in range(self.list_tree.topLevelItemCount()):
+            item = self.list_tree.topLevelItem(i)
+            if item.data(0, Qt.UserRole) == key:
+                self.list_tree.setCurrentItem(item)
+                break
+        self.list_tree.blockSignals(False)
+
+    def _on_list_selection_changed(
+        self, current: Optional[QTreeWidgetItem], _previous: Optional[QTreeWidgetItem]
+    ) -> None:
+        if not current:
+            return
+        key = current.data(0, Qt.UserRole)
+        if key in self._device_map:
+            self._selected_key = key
+            self._show_device_details(self._device_map[key])
+
+    def _on_topo_selection_changed(
+        self, current: Optional[QTreeWidgetItem], _previous: Optional[QTreeWidgetItem]
+    ) -> None:
+        if not current:
+            return
+        key = current.data(0, Qt.UserRole)
+        if key in self._device_map:
+            self._selected_key = key
+            self._select_device_in_views(key)
+            self._show_device_details(self._device_map[key])
+
+    def _show_device_details(self, dev: UsbDevice) -> None:
+        self.lbl_device_title.setText(dev.display_name)
+        self.lbl_device_subtitle.setText(
+            f"Bus {dev.bus:03d} Device {dev.dev:03d}  •  ID {dev.id_str}"
+            + (f"  •  {dev.sysfs_path}" if dev.sysfs_path else "")
+        )
+        self.btn_copy_id.setEnabled(True)
+
+        rows = [
+            ("Bus / Device", f"Bus {dev.bus:03d}, Device {dev.dev:03d}"),
+            ("Vendor : Product ID", dev.id_str),
+            ("lsusb Description", dev.description or "-"),
+            ("Manufacturer", dev.manufacturer or "-"),
+            ("Product", dev.product or "-"),
+            ("Serial Number", dev.serial or "-"),
+            ("USB Version", dev.usb_version or "-"),
+            ("Speed", dev.speed or "-"),
+            ("Max Power", dev.max_power or "-"),
+            ("Kernel Driver", dev.driver or "-"),
+            (
+                "Device Class / Sub / Proto",
+                f"{dev.dev_class or '-'} / {dev.dev_subclass or '-'} / {dev.dev_protocol or '-'}",
+            ),
+            ("Interfaces", dev.num_interfaces or "-"),
+            ("Sysfs Path", str(dev.sysfs_path) if dev.sysfs_path else "-"),
+        ]
+        self._populate_kv_table(self.overview_table, rows)
+        self._populate_kv_table(self.sysfs_table, sorted(dev.sysfs_attrs.items()))
+        self.verbose_text.setPlainText(get_verbose_descriptors(dev.bus, dev.dev))
+
+    def _clear_details(self) -> None:
+        self.lbl_device_title.setText("No matching USB devices")
+        self.lbl_device_subtitle.setText("")
+        self.btn_copy_id.setEnabled(False)
+        self.overview_table.setRowCount(0)
+        self.sysfs_table.setRowCount(0)
+        self.verbose_text.clear()
+
+    @staticmethod
+    def _populate_kv_table(table: QTableWidget, rows: list[tuple[str, str]]) -> None:
+        table.setRowCount(len(rows))
+        for row_idx, (key, val) in enumerate(rows):
+            key_item = QTableWidgetItem(key)
+            key_font = key_item.font()
+            key_font.setBold(True)
+            key_item.setFont(key_font)
+            table.setItem(row_idx, 0, key_item)
+            table.setItem(row_idx, 1, QTableWidgetItem(val))
+
+    def _copy_selected_id(self) -> None:
+        if not self._selected_key or self._selected_key not in self._device_map:
+            return
+        id_str = self._device_map[self._selected_key].id_str
+        QApplication.clipboard().setText(id_str)
+        self.status_bar.showMessage(f"Copied {id_str} to clipboard", 3000)
+
+    def _copy_descriptors(self) -> None:
+        text = self.verbose_text.toPlainText()
+        if text:
+            QApplication.clipboard().setText(text)
+            self.status_bar.showMessage("Copied descriptors to clipboard", 3000)
+
+    def _find_in_descriptors(self) -> None:
+        term = self.desc_search.text()
+        if not term:
+            return
+        if not self.verbose_text.find(term):
+            cursor = self.verbose_text.textCursor()
+            cursor.movePosition(cursor.Start)
+            self.verbose_text.setTextCursor(cursor)
+            if not self.verbose_text.find(term):
+                self.status_bar.showMessage(f"'{term}' not found in descriptors", 3000)
+
+    def _update_status_bar(self) -> None:
+        total = len(self._devices)
+        non_hub = sum(1 for d in self._devices if not d.is_root_hub)
+        buses = len({d.bus for d in self._devices})
+        now = datetime.now().strftime("%H:%M:%S")
+        self.status_bar.showMessage(
+            f"{total} USB devices ({non_hub} non-hub) across {buses} buses  •  Updated {now}"
+        )
+
+    def _export_report(self) -> None:
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export USB Report",
+            "lsusb-report.txt",
+            "Text Report (*.txt);;JSON (*.json)",
+        )
+        if not path:
+            return
+
+        if selected_filter.startswith("JSON") or path.endswith(".json"):
+            payload = [
+                {
+                    "bus": d.bus,
+                    "dev": d.dev,
+                    "vid": d.vid,
+                    "pid": d.pid,
+                    "description": d.description,
+                    "manufacturer": d.manufacturer,
+                    "product": d.product,
+                    "serial": d.serial,
+                    "speed": d.speed,
+                    "usb_version": d.usb_version,
+                    "max_power": d.max_power,
+                    "driver": d.driver,
+                    "sysfs_path": str(d.sysfs_path) if d.sysfs_path else None,
+                    "sysfs_attrs": d.sysfs_attrs,
+                }
+                for d in self._devices
+            ]
+            content = json.dumps(payload, indent=2)
+        else:
+            out_list, out_tree = get_raw_lsusb_outputs()
+            sections = [
+                "=== lsusb ===",
+                out_list.strip(),
+                "",
+                "=== lsusb -t ===",
+                out_tree.strip(),
+            ]
+            if self._selected_key and self._selected_key in self._device_map:
+                dev = self._device_map[self._selected_key]
+                sections.extend(
+                    [
+                        "",
+                        f"=== lsusb -v -s {dev.bus:03d}:{dev.dev:03d} ===",
+                        self.verbose_text.toPlainText(),
+                    ]
+                )
+            content = "\n".join(sections)
+
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            self.status_bar.showMessage(f"Exported report to {path}", 4000)
+        except OSError as exc:
+            QMessageBox.critical(self, "Export Failed", str(exc))
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName("lsusb-gui")
+    app.setDesktopFileName("lsusb-gui")
+    window = LsusbMainWindow()
+    window.show()
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=USB Devices (lsusb GUI)
+Comment=Inspect connected USB devices, topology, and descriptors
+Exec=lsusb-gui
+Icon=drive-removable-media-usb
+Terminal=false
+Categories=System;Monitor;Utility;
+Keywords=usb;lsusb;hardware;devices;
