@@ -56,7 +56,8 @@ if [[ "${WITH_NOTIFY}" == "true" ]]; then
     mkdir -p "${SYSTEMD_USER_DIR}"
     install -m 644 "${SCRIPT_DIR}/charger-notify.service" "${SYSTEMD_USER_DIR}/charger-notify.service"
     systemctl --user daemon-reload
-    systemctl --user enable --now charger-notify.service
+    systemctl --user reenable charger-notify.service
+    systemctl --user restart charger-notify.service
     echo "Enabled charger-notify.service."
 fi
 

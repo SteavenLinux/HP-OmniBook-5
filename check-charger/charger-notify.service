@@ -1,5 +1,6 @@
 [Unit]
 Description=Desktop notifications for USB-C / AC charger connections
+PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
@@ -9,4 +10,4 @@ Restart=on-failure
 RestartSec=3
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
